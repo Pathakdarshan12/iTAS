@@ -3,6 +3,7 @@ import os
 import uuid
 import hashlib
 import time
+import pandas as pd
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
@@ -17,38 +18,80 @@ load_dotenv()
 sf = SnowflakeConnection()
 
 
+# Google is left out: JobSpy says Google Jobs is currently unavailable
+BOARDS = ['indeed', 'linkedin', 'naukri', 'glassdoor']
+
+# Snowflake's COPY reads the CSV by position, so the order must not follow the library's
+COLUMNS = (
+    'id site job_url job_url_direct title company location date_posted job_type salary_source interval '
+    'min_amount max_amount currency is_remote job_level job_function listing_type emails description '
+    'company_industry company_url company_logo company_url_direct company_addresses company_num_employees '
+    'company_revenue company_description skills experience_range company_rating company_reviews_count '
+    'vacancy_count work_from_home_type'
+).split()
+
+RATE_LIMIT_WAIT = 90  # seconds
+
+
 class Command(BaseCommand):
     help = 'Scrapes job data and saves it to the database'
 
-    def handle(self, *args, **options):
-        # Fixed parameters
-        search_term = 'data engineer'
-        location = 'Pune, Maharashtra, India'
-        results_wanted = 10000
+    def add_arguments(self, parser):
+        parser.add_argument('--search', action='append', help='Search term; repeat for several')
+        parser.add_argument('--location', default='Pune, Maharashtra, India')
+        parser.add_argument('--hours', type=int, default=168, help='Maximum age of a posting (default: 7 days)')
+        parser.add_argument('--results', type=int, default=100, help='Maximum results per board and search term')
+        parser.add_argument('--boards', nargs='+', choices=BOARDS, default=BOARDS)
 
+    def scrape_board(self, board, search_term, options):
+        """Return (jobs, error) for one board, waiting out a rate limit once."""
+        for attempt in (1, 2):
+            try:
+                jobs = scrape_jobs(
+                    site_name=[board],
+                    search_term=search_term,
+                    location=options['location'],
+                    results_wanted=options['results'],
+                    hours_old=options['hours'],
+                    country_indeed='India',
+                    fetch_description=True,
+                )
+                error = (jobs.attrs.get('errors') or {}).get(board)
+            except Exception as e:
+                jobs, error = pd.DataFrame(), str(e)
+            if attempt == 2 or not error or '429' not in error or len(jobs):
+                return jobs, error
+            self.stdout.write(f'{board}: rate limited, retrying in {RATE_LIMIT_WAIT}s')
+            time.sleep(RATE_LIMIT_WAIT)
+
+    def scrape_all(self, options):
+        found, failed = [], []
+        for search_term in options['search'] or ['data engineer']:
+            for board in options['boards']:
+                jobs, error = self.scrape_board(board, search_term, options)
+                self.stdout.write(f'{board}: {len(jobs)} jobs for "{search_term}"')
+                if error:
+                    failed.append(board)
+                    self.stderr.write(self.style.WARNING(f'{board} reported: {error[:200]}'))
+                if len(jobs):
+                    found.append(jobs)
+        if not found:
+            raise CommandError('No jobs found' + (f"; boards with errors: {', '.join(failed)}" if failed else ''))
+        # astype(object) keeps a column that is empty on one board from changing another's values
+        jobs_df = pd.concat([f.reindex(columns=COLUMNS).astype(object) for f in found], ignore_index=True)
+        return jobs_df.drop_duplicates('job_url').reset_index(drop=True)
+
+    def handle(self, *args, **options):
         # Generate batch ID for this scraping session
         batch_id = str(uuid.uuid4())
         scraped_at = datetime.now().isoformat()
-
-        self.stdout.write(f'Starting job scraping for: {search_term}')
 
         # Create the output folder first so a path problem can't discard a finished scrape
         output_dir = os.path.join(settings.BASE_DIR, 'scrapped_jobs')
         os.makedirs(output_dir, exist_ok=True)
 
-        # Scrape jobs
+        jobs_df = self.scrape_all(options)
         try:
-            jobs_df = scrape_jobs(
-                site_name=["indeed", "linkedin", "google"],
-                search_term=search_term,
-                google_search_term=f"{search_term} jobs near Pune, Maharashtra",
-                location=location,
-                results_wanted=results_wanted,
-                hours_old=24,
-                country_indeed='India',
-                linkedin_fetch_description = True,
-            )
-
             timestamp = datetime.now().strftime("%d-%m-%Y-%H-%M-%S")
             filename = f"jobs_{timestamp}.csv"
             filepath = os.path.join(output_dir, filename)
@@ -64,12 +107,12 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS(f'Saved {len(jobs_df)} jobs to {filename}'))
 
         except Exception as e:
-            self.stderr.write(self.style.ERROR(f'Error during scraping: {e}'))
+            self.stderr.write(self.style.ERROR(f'Error saving the CSV: {e}'))
             return
 
         # Save to database
         created_count = 0
-        skipped_count = 0
+        refreshed_count = 0
         error_count = 0
 
         # Column sizes come from the model so the two can't drift apart
@@ -78,7 +121,7 @@ class Command(BaseCommand):
         def field_str(row, name):
             """Return the row's value as text that fits the model column."""
             value = row.get(name)
-            if value is None or (isinstance(value, float) and value != value):  # Check for NaN
+            if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):  # None, NaN, NaT, NA
                 return ''
             text = str(value)
             if len(text) <= max_lengths[name]:
@@ -164,8 +207,18 @@ class Command(BaseCommand):
             try:
                 # Check if job already exists (by job_url to avoid duplicates)
                 job_url = field_str(row, 'job_url')
-                if job_url and Jobs.objects.filter(job_url=job_url).exists():
-                    skipped_count += 1
+                existing = Jobs.objects.filter(job_url=job_url).first() if job_url else None
+                if existing:
+                    # Still listed: refresh it, but never replace a value with a blank
+                    for name in ('title', 'company', 'location', 'date_posted', 'job_type', 'job_url_direct',
+                                 'min_amount', 'max_amount', 'currency', 'description'):
+                        value = field_str(row, name)
+                        if value:
+                            setattr(existing, name, value)
+                    existing.jobs_scraped_at = scraped_at
+                    existing.batch_id = batch_id
+                    existing.save()
+                    refreshed_count += 1
                     continue
 
                 # Create Jobs object with transaction per record
@@ -219,7 +272,7 @@ class Command(BaseCommand):
             f'\n=== Scraping Summary ===\n'
             f'Total scraped: {len(jobs_df)}\n'
             f'Created: {created_count}\n'
-            f'Skipped (duplicates): {skipped_count}\n'
+            f'Refreshed (already known): {refreshed_count}\n'
             f'Errors: {error_count}\n'
             f'Batch ID: {batch_id}\n'
         ))

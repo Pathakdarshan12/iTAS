@@ -1,7 +1,8 @@
 from django.shortcuts import render
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 
-from django.db.models import Q
+from django.db.models import F, Q, Value
+from django.db.models.functions import Coalesce, NullIf, Substr
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -48,9 +49,11 @@ def job_search(request):
     jobs = jobs.filter(Q(title__icontains=word) | Q(company__icontains=word) | Q(location__icontains=word))
   if site:
     jobs = jobs.filter(site=site)
+  # Boards don't always give a posting date; then the day it was scraped stands in.
+  # Both are ISO text, so they sort and compare as strings.
+  jobs = jobs.annotate(listed_on=Coalesce(NullIf(F('date_posted'), Value('')), Substr('jobs_scraped_at', 1, 10)))
   if age != 'all':
-    # jobs_scraped_at holds local ISO text, so it sorts and compares as a string
-    jobs = jobs.filter(jobs_scraped_at__gte=(datetime.now() - timedelta(days=int(age))).isoformat())
+    jobs = jobs.filter(listed_on__gte=(date.today() - timedelta(days=int(age))).isoformat())
   mine = JobTracker.objects.filter(user=request.user)
   applied = mine.filter(applied_at__isnull=False).values('job_id')
   if status == 'saved':
@@ -61,7 +64,7 @@ def job_search(request):
     jobs = jobs.exclude(pk__in=applied)
 
   # id breaks ties: every job in a batch shares the same jobs_scraped_at
-  jobs = jobs.order_by('-jobs_scraped_at', 'id')
+  jobs = jobs.order_by('-listed_on', '-jobs_scraped_at', 'id')
   page = Paginator(jobs, JOBS_PER_PAGE).get_page(request.GET.get('page'))
   trackers = {t.job_id: t for t in mine.filter(job__in=[job.pk for job in page])}
   for job in page:

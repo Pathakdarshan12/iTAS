@@ -35,7 +35,7 @@
                   </select>
                 </div>
                 <div class="col-md-2">
-                  <label class="text-sm mb-1" for="f-age">Scraped</label>
+                  <label class="text-sm mb-1" for="f-age">Posted</label>
                   <select id="f-age" name="age" class="form-control border px-2">
                     {% for value, label in age_choices %}<option value="{{ value }}" {% if value == age %}selected{% endif %}>{{ label }}</option>{% endfor %}
                   </select>

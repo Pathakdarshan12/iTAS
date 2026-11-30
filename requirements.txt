@@ -9,7 +9,7 @@ psycopg2-binary==2.9.11
 psycopg2==2.9.11
 PyPDF2==3.0.1
 python-dotenv==1.0.1
-python-jobspy==1.1.82
+python-jobspy==1.5.0
 snowflake-connector-python==4.1.1
 sqlparse==0.5.3
 str2bool==1.1
