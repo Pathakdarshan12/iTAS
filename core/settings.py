@@ -28,12 +28,16 @@ if not SECRET_KEY:
     SECRET_KEY = ''.join(random.choice( string.ascii_lowercase  ) for i in range( 32 ))
 
 # Enable/Disable DEBUG Mode
-# DEBUG = str2bool(os.environ.get('DEBUG'))
-DEBUG = True
+# Off unless explicitly enabled, so a missing .env never exposes debug pages
+DEBUG = bool(str2bool(os.environ.get('DEBUG', 'False').strip()))
 #print(' DEBUG -> ' + str(DEBUG) ) 
 
-# Docker HOST
-ALLOWED_HOSTS = ['*']
+# Comma-separated list, e.g. ALLOWED_HOSTS=example.com,www.example.com
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1,[::1]').split(',')
+    if host.strip()
+]
 
 # Add here your deployment HOSTS
 CSRF_TRUSTED_ORIGINS = ['http://localhost:8000', 'http://localhost:5085', 'http://127.0.0.1:8000', 'http://127.0.0.1:5085']

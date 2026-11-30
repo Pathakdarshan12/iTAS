@@ -43,3 +43,4 @@ env/
 
 # Ignore configuration files
 *.cfg
+/scrapped_jobs/*

@@ -19,6 +19,85 @@ import re
 import os
 from collections import Counter
 
+MONTHS = ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
+
+_MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?'
+          r'|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)')
+_DATE = rf"(?:\b{_MONTH}\.?,?\s*(?:19|20)\d{{2}}|(?<!\d)(?:0?[1-9]|1[0-2])/(?:19|20)\d{{2}}|(?<!\d)(?:19|20)\d{{2}})"
+DATE_RANGE = re.compile(rf"({_DATE})\s*(?:-|–|—|\bto\b)\s*({_DATE}|present|current)(?!\d)")
+
+PHONE = re.compile(
+    r'(?<!\d)(?:'
+    r'(?:\+?\d{1,3}[ .-]?)?'
+    r'(?:\(\d{3}\)[ .-]?\d{3}[ .-]?\d{4}|\d{3}[ .-]\d{3}[ .-]\d{4}|\d{5}[ -]?\d{5})'
+    r'|\+\d{1,3}(?:[ .-]?\(?\d{1,5}\)?){2,5}'
+    r')(?!\d)'
+)
+
+# Places accepted after "City, ". A list is needed because skills such as
+# "Python, DB" have exactly the same shape as "Austin, TX".
+REGIONS = (
+    'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Delhi', 'Goa', 'Gujarat',
+    'Haryana', 'Himachal Pradesh', 'Jharkhand', 'Karnataka', 'Kerala', 'Madhya Pradesh', 'Maharashtra',
+    'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu',
+    'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal',
+    'India', 'USA', 'United States', 'UK', 'United Kingdom', 'Canada', 'Australia', 'Germany', 'France',
+    'Ireland', 'Netherlands', 'Singapore', 'UAE', 'United Arab Emirates',
+) + tuple('AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ '
+          'NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC'.split())
+LOCATION = re.compile(r'\b[A-Z][a-z]+(?: [A-Z][a-z]+){0,2}, *(?:%s)\b' % '|'.join(sorted(REGIONS, key=len, reverse=True)))
+
+# Skills that are also ordinary letters or words. They only count when written
+# in this exact case and standing alone in a list ("Python, R, Go").
+AMBIGUOUS_SKILLS = {'c': 'C', 'r': 'R', 'go': 'Go|GO'}
+_LIST_START = r"(?:^|[,;:|/•·(\[]|\s&\s|(?:^|\s)[-–]\s|\band\b|\bor\b)"
+_LIST_END = r"(?:$|[,;|/•·)\]]|\.(?:\s|$)|\s&\s|\s(?:and|or|programming|language|developer)\b)"
+
+# Words allowed beside a section name, e.g. "Education & Certifications"
+HEADER_MODIFIERS = {'and', '&', 'key', 'relevant', 'career', 'personal', 'academic', 'professional',
+                    'executive', 'industry', 'achievements', 'tools', 'soft', 'training', 'courses'}
+
+DEGREES = {
+    'Bachelor': r"(?i:\bbachelor(?:['’]?s)?\b|\bb\.(?:s|a|e|sc|tech|com)\b|\bb\.?(?:sc|tech|com)\b|\bbca\b|\bbba\b)"
+                r"|\b(?:BS|BA|BE)\s+(?:in|of|degree)\b",
+    'Master': r"(?i:\bmaster['’]s\b|\bmasters\b|\bmaster (?:of|in|degree)\b|\bm\.(?:s|a|e|sc|tech|com|c\.a)\b"
+              r"|\bm\.?(?:sc|tech|com)\b|\bmca\b|\bmba\b|\bm\.b\.a\b)"
+              r"|\b(?:MS|MA|ME)\s+(?:in|of|degree)\b",
+    'PhD': r"(?i:\bph\.?\s?d\b|\bdoctorate\b)",
+    'Associate': r"(?i:\bassociate['’]s\b|\bassociates?(?: degree\b| of (?:arts|science|applied)\b)|\ba\.(?:s|a)\.)",
+}
+
+
+def _month_index(text, today):
+    """Return (months since year 0, has_month) for a matched date."""
+    if text in ('present', 'current'):
+        return today.year * 12 + today.month - 1, True
+    year = int(text[-4:])
+    if '/' in text:
+        return year * 12 + int(text.split('/')[0]) - 1, True
+    if text[:3] in MONTHS:
+        return year * 12 + MONTHS.index(text[:3]), True
+    return year * 12, False
+
+
+def months_covered(ranges, today=None):
+    """Total months across date ranges, counting overlapping jobs once."""
+    today = today or datetime.now()
+    now = today.year * 12 + today.month  # exclusive end of the current month
+    spans = []
+    for start_text, end_text in ranges:
+        start, _ = _month_index(start_text, today)
+        end, has_month = _month_index(end_text, today)
+        end = min(end + (1 if has_month else 0), now)
+        if end > start:
+            spans.append((start, end))
+    total, covered_to = 0, 0
+    for start, end in sorted(spans):
+        total += max(0, end - max(start, covered_to))
+        covered_to = max(covered_to, end)
+    return total
+
+
 class IndustryATSScanner:
     """Professional ATS Resume Scanner"""
 
@@ -110,11 +189,11 @@ class IndustryATSScanner:
             raise ValueError(f"Unsupported format: {ext}")
 
     def extract_contact_info(self, text):
-        email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+        email_pattern = r'\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}\b'
         emails = re.findall(email_pattern, text)
 
-        phone_pattern = r'(?:\+?\d{1,3}[-.\s]?)?\d{10}'
-        phones = re.findall(phone_pattern, text)
+        phones = [p.strip() for p in PHONE.findall(text.replace('\xa0', ' '))
+                  if 10 <= len(re.sub(r'\D', '', p)) <= 15]
 
         linkedin = re.findall(r'linkedin\.com/in/[\w-]+', text.lower())
         github = re.findall(r'github\.com/[\w-]+', text.lower())
@@ -122,72 +201,76 @@ class IndustryATSScanner:
         lines = [line.strip() for line in text.split('\n') if line.strip()]
         name = lines[0] if lines else "Not found"
 
-        location = re.findall(r'[A-Z][a-z]+,\s*[A-Z]{2}', text)
+        # Only the top of the resume: later lines are schools and employers
+        location = LOCATION.search('\n'.join(lines[1:8]))
 
         return {
             'name': name,
-            'emails': list(set(emails)),
-            'phones': list(set([p if isinstance(p, str) else p[0] for p in phones])),
+            'emails': list(dict.fromkeys(emails)),
+            'phones': list(dict.fromkeys(phones)),
             'linkedin': linkedin,
             'github': github,
-            'location': location[0] if location else None
+            'location': location.group() if location else None
         }
+
+    def match_header(self, line):
+        """Return (section, inline content) if the line is a section header, else None."""
+        head, _, rest = line.partition(':')
+        head = re.sub(r'\s+', ' ', head.lower()).strip(' \t•·●▪*-–—_=#|')
+        words = head.split()
+        if not words or len(words) > 5:
+            return None
+        allowed = HEADER_MODIFIERS.union(*(h.split() for h in self.section_headers))
+        if not all(w.strip(',/') in allowed for w in words):
+            return None
+        found = [(m.start(), -len(h), h) for h in self.section_headers
+                 for m in [re.search(r'\b' + h + r'\b', head)] if m]
+        # First section named wins; at the same position the longest name wins
+        return (min(found)[2], rest.strip()) if found else None
 
     def detect_sections(self, text):
-        detected = {}
-        lines = text.split('\n')
+        content = {}
         current_section = None
-        content = []
 
-        for line in lines:
-            line_lower = line.lower().strip()
-            is_header = False
+        for line in text.split('\n'):
+            header = self.match_header(line)
+            if header:
+                current_section, rest = header
+                # A repeated header extends its section instead of replacing it
+                lines = content.setdefault(current_section, [])
+                if rest:
+                    lines.append(rest)
+            elif current_section:
+                content[current_section].append(line)
 
-            for header in self.section_headers:
-                if header in line_lower and len(line_lower) < 50:
-                    if current_section:
-                        detected[current_section] = '\n'.join(content)
-                    current_section = header
-                    content = []
-                    is_header = True
-                    break
+        return {section: '\n'.join(lines) for section, lines in content.items()}
 
-            if not is_header and current_section:
-                content.append(line)
+    @staticmethod
+    def graduation_years(education_text):
+        """Years studies ended: a date range counts as its end year."""
+        text = education_text.lower()
+        years = [end[-4:] for _, end in DATE_RANGE.findall(text) if end[-4:].isdigit()]
+        years += re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', DATE_RANGE.sub(' ', text))
+        return sorted(set(years))
 
-        if current_section:
-            detected[current_section] = '\n'.join(content)
+    def extract_education(self, text, education_text=''):
+        found = [degree for degree, pattern in DEGREES.items() if re.search(pattern, text)]
 
-        return detected
-
-    def extract_education(self, text):
-        degrees = {
-            'Bachelor': r"bachelor[']?s?|b\.?s\.?|b\.?a\.?",
-            'Master': r"master[']?s?|m\.?s\.?|m\.?a\.?|mba",
-            'PhD': r"ph\.?d\.?|doctorate",
-            'Associate': r"associate[']?s?|a\.?s\.?"
-        }
-
-        found = []
-        text_lower = text.lower()
-
-        for degree, pattern in degrees.items():
-            if re.search(pattern, text_lower):
-                found.append(degree)
-
-        years = re.findall(r'\b(19|20)\d{2}\b', text)
+        years = re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', text)
         gpa_match = re.findall(r'gpa[:\s]+(\d\.\d+)', text.lower())
 
         return {
-            'degrees': list(set(found)),
-            'years': list(set(years)),
+            'degrees': found,
+            'years': sorted(set(years)),
+            'graduation_years': self.graduation_years(education_text),
             'gpa': gpa_match[0] if gpa_match else None
         }
 
-    def extract_experience(self, text):
+    def extract_experience(self, text, work_text=None):
+        """work_text limits dated experience to job history, so degrees don't count."""
         exp_patterns = [
-            r'(\d+)\+?\s*years?\s*(?:of\s*)?experience',
-            r'experience\s*(?:of\s*)?(\d+)\+?\s*years?'
+            r'(?<!\d)(\d{1,2})\+?\s*years?\s*(?:of\s*)?experience',
+            r'experience\s*(?:of\s*)?(\d{1,2})\+?\s*years?'
         ]
 
         years = []
@@ -195,23 +278,27 @@ class IndustryATSScanner:
             matches = re.findall(pattern, text.lower())
             years.extend([int(y) for y in matches])
 
-        date_ranges = re.findall(
-            r'((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec'
-            r'|january|february|march|april|may|june|july|august|'
-            r'september|october|november|december)\.?\s*\d{4}'
-            r'|(?:19|20)\d{2})'
-            r'\s*(?:-|–|—|to)\s*'
-            r'((?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec'
-            r'|january|february|march|april|may|june|july|august|'
-            r'september|october|november|december)\.?\s*\d{4}'
-            r'|(?:19|20)\d{2}|present|current)',
-            text.lower()
-        )
+        date_ranges = DATE_RANGE.findall(text.lower())
+        work_ranges = date_ranges if work_text is None else DATE_RANGE.findall(work_text.lower())
+        years_from_dates = round(months_covered(work_ranges) / 12, 1)
 
         return {
             'years_mentioned': max(years) if years else None,
+            'years_from_dates': years_from_dates,
+            'total_years': max([years_from_dates] + years),
             'date_ranges': len(date_ranges)
         }
+
+    @staticmethod
+    def has_skill(skill, text):
+        if skill in AMBIGUOUS_SKILLS:
+            pattern = rf"{_LIST_START}[ \t]{{0,5}}(?:{AMBIGUOUS_SKILLS[skill]})(?={_LIST_END})"
+            return (re.search(pattern, text, re.MULTILINE) is not None
+                    or (skill == 'go' and re.search(r'\bgolang\b', text, re.IGNORECASE) is not None))
+        # \b fails beside symbols ("C++"), so check the neighbouring characters instead
+        plural = 's?' if skill[-1].isalpha() and len(skill) > 2 else ''
+        pattern = r'(?<!\w)' + re.escape(skill) + plural + r'(?![\w+#])'
+        return re.search(pattern, text, re.IGNORECASE) is not None
 
     def extract_skills(self, text):
         text_lower = text.lower()
@@ -222,8 +309,7 @@ class IndustryATSScanner:
         for category, skills in self.technical_skills.items():
             cat_skills = []
             for skill in skills:
-                pattern = r'\b' + re.escape(skill) + r's?\b'
-                if re.search(pattern, text_lower):
+                if self.has_skill(skill, text):
                     technical.append(skill)
                     cat_skills.append(skill)
             if cat_skills:
@@ -242,12 +328,12 @@ class IndustryATSScanner:
 
     def check_achievements(self, text):
         patterns = [
-            r'\d+%',
+            r'(?<!\d)\d+%',
             r'\$\d+',
-            r'increased.*\d+',
-            r'decreased.*\d+',
-            r'improved.*\d+',
-            r'reduced.*\d+'
+            r'increased.{0,200}(?<!\d)\d{1,20}',
+            r'decreased.{0,200}(?<!\d)\d{1,20}',
+            r'improved.{0,200}(?<!\d)\d{1,20}',
+            r'reduced.{0,200}(?<!\d)\d{1,20}'
         ]
 
         achievements = []
@@ -276,18 +362,20 @@ class IndustryATSScanner:
 
         contact = self.extract_contact_info(resume_text)
         sections = self.detect_sections(resume_text)
-        education = self.extract_education(resume_text)
-        experience = self.extract_experience(resume_text)
+        education_text = '\n'.join(sections.get(name, '') for name in ('education', 'academic background'))
+        education = self.extract_education(resume_text, education_text)
+        work_text = '\n'.join(body for name, body in sections.items() if 'experience' in name)
+        experience = self.extract_experience(resume_text, work_text)
         skills = self.extract_skills(resume_text)
         achievements = self.check_achievements(resume_text)
         keywords = self.calculate_keywords(resume_text)
 
-        # Calculate score
+        # Calculate score (15 + 20 + 10 + 20 + 25 + 10 = 100)
         score = 0
         score += 15 if (contact['emails'] and contact['phones']) else 5
         score += min(20, len(sections) * 4)
         score += 10 if education['degrees'] else 5
-        score += min(15, (experience['years_mentioned'] or 0) * 2)
+        score += min(20, experience['total_years'] * 2)
         score += min(25, len(skills['technical']) * 2)
         score += 10 if achievements['has_achievements'] else 0
 
@@ -318,6 +406,12 @@ class Command(BaseCommand):
         file_path = options['file_path']
         detailed = options.get('detailed', False)
         no_save = options.get('no_save', False)
+
+        # Redirected output on Windows uses a legacy code page that can't encode the
+        # emoji below; substitute them rather than crash after the resume is saved
+        for stream in (self.stdout, self.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(errors='replace')
 
         self.stdout.write(self.style.SUCCESS('\n' + '=' * 70))
         self.stdout.write(self.style.SUCCESS('ATS RESUME SCANNER - WITH DATABASE STORAGE'))
@@ -355,11 +449,11 @@ class Command(BaseCommand):
 
                     # Education
                     degrees=results['education']['degrees'],
-                    graduation_years=results['education']['years'],
+                    graduation_years=results['education']['graduation_years'],
                     gpa=results['education']['gpa'],
 
                     # Experience
-                    years_of_experience=results['experience']['years_mentioned'],
+                    years_of_experience=int(results['experience']['total_years']),
                     total_jobs=results['experience']['date_ranges'],
 
                     # Skills
@@ -371,10 +465,10 @@ class Command(BaseCommand):
                     # Sections
                     sections_detected=results['sections'],
                     has_summary='summary' in results['sections'] or 'objective' in results['sections'],
-                    has_experience_section='experience' in results['sections'] or 'work experience' in results[
-                        'sections'],
-                    has_education_section='education' in results['sections'],
-                    has_skills_section='skills' in results['sections'] or 'technical skills' in results['sections'],
+                    has_experience_section=any('experience' in s for s in results['sections']),
+                    has_education_section=any(s in results['sections'] for s in ('education', 'academic background')),
+                    has_skills_section=any(s in results['sections'] for s in (
+                        'skills', 'technical skills', 'core competencies')),
 
                     # Achievements
                     has_quantifiable_achievements=results['achievements']['has_achievements'],

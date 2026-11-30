@@ -36,7 +36,8 @@ The "Intelligent Talent Acquisition System" aims to revolutionize the hiring pro
 ## Technologies Used
 
 - **Frontend:** HTML, CSS, JavaScript, Bootstrap
-- **Backend:** Django, Flask, Python, MySQL
+- **Backend:** Django, Python, PostgreSQL
+- **Data Pipeline:** JobSpy, Snowflake
 - **Deep Learning:** Transformers, Gemma-7b, HuggingFace, TensorFlow, PyTorch
 - **Tools:** Gradio, VSCode, GitHub, Colab
 
@@ -48,8 +49,10 @@ The "Intelligent Talent Acquisition System" aims to revolutionize the hiring pro
 
 ### Software Requirements
 
+- Python 3.11
 - Django
-- MySQL
+- PostgreSQL
+- Snowflake (optional, for the job pipeline)
 - HTML, CSS, JavaScript
 
 ## Installation
@@ -64,28 +67,59 @@ The "Intelligent Talent Acquisition System" aims to revolutionize the hiring pro
    cd iTAS
    ```
 
-3. Install dependencies:
+3. Create a virtual environment and install dependencies:
    ```
+   python -m venv venv
+   venv\Scripts\activate
    pip install -r requirements.txt
    ```
 
+4. Create a `.env` file in the project root (never commit it):
+   ```
+   DEBUG=True
+   SECRET_KEY=<long random string>
+   ALLOWED_HOSTS=localhost,127.0.0.1
+
+   DB_NAME=itas
+   DB_USER=<user>
+   DB_PASSWORD=<password>
+   DB_HOST=localhost
+   DB_PORT=5432
+
+   # Only needed for scrape_jobs
+   SNOWFLAKE_ACCOUNT=<account>
+   SNOWFLAKE_USER=<user>
+   SNOWFLAKE_PASSWORD=<password>
+   SNOWFLAKE_ROLE=INGESTION_ROLE
+   SNOWFLAKE_WAREHOUSE=COMPUTE_WH
+   SNOWFLAKE_DATABASE=ITAS
+   SNOWFLAKE_SCHEMA=DEV
+   ```
+   In production set `DEBUG=False` and your own `ALLOWED_HOSTS`, then run `python manage.py collectstatic`.
+
 ## Usage
 
-1. Set up the database:
-   - Create a MySQL database and configure settings in `settings.py`.
-
-2. Run migrations:
+1. Create the PostgreSQL database named in `.env`, then check the connection and run migrations:
    ```
-   python manage.py makemigrations
+   python manage.py check_db_connection
    python manage.py migrate
+   python manage.py createsuperuser
    ```
 
-3. Start the Django development server:
+2. Start the Django development server:
    ```
    python manage.py runserver
    ```
 
-4. Access the application at `http://localhost:8000` in your web browser.
+3. Access the application at `http://localhost:8000` in your web browser.
+
+### Commands
+
+| Command | Purpose |
+|---|---|
+| `python manage.py scrape_jobs` | Scrape jobs into PostgreSQL and Snowflake |
+| `python manage.py ats_resume_scan resume.pdf` | Score a resume (`--no-save` to skip the database) |
+| `python snowflake/check_pipeline.py --role <role>` | Test the Snowflake SQL in a throwaway schema |
 
 ## Folder Structure
 

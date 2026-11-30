@@ -1,7 +1,5 @@
 from django.contrib import admin
-
-from django.contrib import admin
-from .models import Resume
+from .models import Jobs, Resume
 
 
 @admin.register(Resume)
@@ -49,3 +47,14 @@ class ResumeAdmin(admin.ModelAdmin):
             'classes': ('collapse',)
         }),
     )
+
+
+@admin.register(Jobs)
+class JobsAdmin(admin.ModelAdmin):
+    list_display = ['title', 'company', 'location', 'site', 'date_posted', 'jobs_scraped_at']
+    list_filter = ['site', 'job_type', 'is_remote']
+    search_fields = ['title', 'company', 'location', 'job_url']
+    list_per_page = 50
+
+    def has_add_permission(self, request):
+        return False  # jobs come from the scrape_jobs command

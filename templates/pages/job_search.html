@@ -43,20 +43,29 @@
                         <span class="text-xs font-weight-bold mb-0">{{ job.location }}</span>
                       </td>
                       <td>
-                        <p class="text-xs font-weight-bold mb-0">{{ job.platform }}</p>
+                        <p class="text-xs font-weight-bold mb-0">{{ job.site }}</p>
                       </td>
                       <td class="align-middle">
-                        <a href="{{ job.link }}" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
+                        <a href="{{ job.job_url }}" rel="noopener noreferrer" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
                           <span class="badge badge-sm bg-gradient-success">Apply</span>
                         </a>
-                        <a href="{{ job.link }}" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
+                        <a href="{{ job.job_url }}" rel="noopener noreferrer" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
                           <span class="badge badge-sm bg-gradient-info">Save</span>
                         </a>
                       </td>
                     </tr>
+                    {% empty %}
+                    <tr><td colspan="5" class="text-center text-sm py-4">No jobs found.</td></tr>
                     {% endfor %}
                 </tbody>
                 </table>
+                {% if jobs.has_other_pages %}
+                <div class="d-flex justify-content-between px-4 pt-3 text-sm">
+                  <span>{% if jobs.has_previous %}<a href="?page={{ jobs.previous_page_number }}">Previous</a>{% endif %}</span>
+                  <span>Page {{ jobs.number }} of {{ jobs.paginator.num_pages }}</span>
+                  <span>{% if jobs.has_next %}<a href="?page={{ jobs.next_page_number }}">Next</a>{% endif %}</span>
+                </div>
+                {% endif %}
               </div>
             </div>
           </div>

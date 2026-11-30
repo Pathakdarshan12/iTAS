@@ -1,7 +1,7 @@
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Skills Master Table (Reference data)
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE SKILLS_MASTER (
+CREATE TABLE IF NOT EXISTS SKILLS_MASTER (
     SKILL_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     SKILL_NAME STRING UNIQUE,
     SKILL_CATEGORY STRING,  -- Technical, Soft Skills, Tools, Languages, Frameworks, etc.
@@ -9,7 +9,10 @@ CREATE OR REPLACE TABLE SKILLS_MASTER (
     CREATED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
 );
 
-INSERT INTO SKILLS_MASTER (SKILL_NAME, SKILL_CATEGORY, ALIASES) VALUES
+-- Safe to rerun: adds missing skills and refreshes the rest, keeping SKILL_IDs stable
+MERGE INTO SKILLS_MASTER m
+USING (
+SELECT column1 AS SKILL_NAME, column2 AS SKILL_CATEGORY, column3 AS ALIASES FROM VALUES
 -- Programming Languages
 ('Python', 'Programming Language', 'python,py'),
 ('Java', 'Programming Language', 'java'),
@@ -34,7 +37,7 @@ INSERT INTO SKILLS_MASTER (SKILL_NAME, SKILL_CATEGORY, ALIASES) VALUES
 ('Django', 'Framework', 'django'),
 ('Flask', 'Framework', 'flask'),
 ('Spring Boot', 'Framework', 'spring,springboot'),
-('.NET', 'Framework', 'dotnet,.net,asp.net'),
+('.NET', 'Framework', 'dotnet,.net,asp.net,vb.net,ado.net'),
 ('Express.js', 'Framework', 'express,expressjs'),
 ('FastAPI', 'Framework', 'fastapi'),
 ('TensorFlow', 'Framework', 'tensorflow,tf'),
@@ -73,17 +76,22 @@ INSERT INTO SKILLS_MASTER (SKILL_NAME, SKILL_CATEGORY, ALIASES) VALUES
 ('ETL', 'Data Engineering', 'etl,extract transform load'),
 
 -- Soft Skills
-('Communication', 'Soft Skill', 'communication,verbal,written'),
+('Communication', 'Soft Skill', 'communication'),
 ('Leadership', 'Soft Skill', 'leadership,team lead'),
-('Problem Solving', 'Soft Skill', 'problem solving,analytical'),
+('Problem Solving', 'Soft Skill', 'problem solving,problem-solving'),
 ('Teamwork', 'Soft Skill', 'teamwork,collaboration,team player'),
 ('Agile', 'Methodology', 'agile,scrum,kanban'),
-('Project Management', 'Soft Skill', 'project management,pmp');
+('Project Management', 'Soft Skill', 'project management,pmp')
+) s
+ON m.SKILL_NAME = s.SKILL_NAME
+WHEN MATCHED THEN UPDATE SET m.SKILL_CATEGORY = s.SKILL_CATEGORY, m.ALIASES = s.ALIASES
+WHEN NOT MATCHED THEN INSERT (SKILL_NAME, SKILL_CATEGORY, ALIASES)
+    VALUES (s.SKILL_NAME, s.SKILL_CATEGORY, s.ALIASES);
 
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Extracted Skills Table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOB_EXTRACTED_SKILLS (
+CREATE TABLE IF NOT EXISTS JOB_EXTRACTED_SKILLS (
     EXTRACTION_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     JOB_ID INTEGER,
     SKILL_ID INTEGER,
@@ -99,7 +107,7 @@ CREATE OR REPLACE TABLE JOB_EXTRACTED_SKILLS (
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Extracted Requirements Table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOB_EXTRACTED_REQUIREMENTS (
+CREATE TABLE IF NOT EXISTS JOB_EXTRACTED_REQUIREMENTS (
     REQUIREMENT_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     JOB_ID INTEGER,
     REQUIREMENT_TYPE STRING,  -- Education, Experience, Certification, Language
@@ -111,7 +119,7 @@ CREATE OR REPLACE TABLE JOB_EXTRACTED_REQUIREMENTS (
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Extracted Benefits Table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOB_EXTRACTED_BENEFITS (
+CREATE TABLE IF NOT EXISTS JOB_EXTRACTED_BENEFITS (
     BENEFIT_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     JOB_ID INTEGER,
     BENEFIT_TYPE STRING,  -- Health Insurance, 401k, Remote, Flexible Hours, etc.
@@ -159,65 +167,55 @@ ORDER BY avg_salary DESC;
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Python UDF for Skills Extraction
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION extract_skills_from_description(description STRING)
-RETURNS ARRAY
+-- Counts mentions of one SKILLS_MASTER row (its name or any alias) in a description,
+-- so SKILLS_MASTER is the only skill list to maintain.
+CREATE OR REPLACE FUNCTION count_skill_mentions(description STRING, skill_name STRING, aliases STRING)
+RETURNS INTEGER
 LANGUAGE PYTHON
-RUNTIME_VERSION = 3.9
-HANDLER = 'extract_skills'
+RUNTIME_VERSION = '3.12'
+HANDLER = 'count_mentions'
 AS
 $$
 import re
+from functools import lru_cache
 
-def extract_skills(description):
-    if not description:
-        return []
+# Single letters and everyday words: only count in this case, alone in a list
+LIST_ONLY = {'c': 'C', 'r': 'R', 'go': 'Go|GO'}
+# Everyday words that must at least be capitalised ("Spring", not "spring")
+CAPITALISED = {'spring', 'express', 'swift', 'rust', 'ruby', 'node', 'elastic'}
 
-    description_lower = description.lower()
+LIST_START = r"(?:^|[,;:|/*•·(\[]|\s&\s|(?:^|\s)[-–]\s|\band\b|\bor\b)"
+LIST_END = r"(?:$|[,;|/*•·)\]]|\.(?:\s|$)|\s&\s|\s(?:and|or|programming|language|developer)\b)"
 
-    # Comprehensive skills list
-    technical_skills = {
-        # Programming Languages
-        'python', 'java', 'javascript', 'typescript', 'c\\+\\+', 'c#', 'go', 'rust',
-        'ruby', 'php', 'swift', 'kotlin', 'scala','matlab', 'perl',
-        'sql', 'nosql', 'html', 'css',
+@lru_cache(maxsize=None)
+def skill_pattern(skill_name, aliases):
+    parts = []
+    for term in {t.strip().lower() for t in [skill_name] + (aliases or '').split(',')}:
+        if not term:
+            continue
+        if term in LIST_ONLY:
+            parts.append(rf"{LIST_START}[ \t]{{0,5}}(?:{LIST_ONLY[term]})(?={LIST_END})")
+        elif term in CAPITALISED:
+            parts.append(rf"(?<!\w)(?:{term.title()}|{term.upper()})(?![\w+#])")
+        elif len(term) <= 2 and term.isalpha():
+            # Short aliases such as "js" must not match inside "vue.js"
+            parts.append(rf"(?i:(?<![\w.]){term}(?![\w+#]))")
+        else:
+            # \b fails beside symbols ("C++", ".NET"), so test the neighbours instead
+            parts.append(rf"(?i:(?<!\w){re.escape(term)}(?![\w+#]))")
+    # Longest first, so "vue.js" is one mention rather than "vue" plus leftovers
+    parts.sort(key=len, reverse=True)
+    return re.compile('|'.join(parts), re.MULTILINE)
 
-        # Frameworks & Libraries
-        'react', 'angular', 'vue\\.?js', 'node\\.?js', 'express', 'django',
-        'flask', 'fastapi', 'spring boot', 'spring', '\\.net', 'asp\\.net',
-        'laravel', 'tensorflow', 'pytorch', 'scikit-learn', 'pandas', 'numpy',
-
-        # Databases
-        'mysql', 'postgresql', 'postgres', 'mongodb', 'redis', 'cassandra',
-        'oracle', 'dynamodb', 'elasticsearch', 'neo4j', 'snowflake', 'sql server',
-
-        # Cloud & DevOps
-        'aws', 'azure', 'gcp', 'google cloud', 'docker', 'kubernetes', 'k8s',
-        'jenkins', 'terraform', 'ansible', 'gitlab', 'github', 'ci/cd',
-
-        # Data & Analytics
-        'spark', 'hadoop', 'airflow', 'kafka', 'tableau', 'power bi', 'looker',
-        'etl', 'data warehousing', 'big data',
-
-        # Tools
-        'git', 'jira', 'confluence', 'slack', 'figma', 'postman', 'linux',
-        'unix', 'windows', 'rest api', 'graphql', 'microservices',
-
-        # Methodologies
-        'agile', 'scrum', 'kanban', 'devops', 'ci/cd', 'tdd', 'bdd'
-    }
-
-    found_skills = []
-
-    for skill in technical_skills:
-        pattern = r'\b' + skill + r'\b'
-        if re.search(pattern, description_lower, re.IGNORECASE):
-            # Clean up the skill name for output
-            clean_skill = skill.replace('\\b', '').replace('\\+\\+', '++').replace('\\.', '.')
-            if clean_skill not in found_skills:
-                found_skills.append(clean_skill.title())
-
-    return found_skills
+def count_mentions(description, skill_name, aliases):
+    if not description or not skill_name:
+        return 0
+    # Scraped markdown escapes punctuation ("C\+\+")
+    text = description.replace(chr(92) * 2, '/').replace(chr(92) + '_', ' ').replace(chr(92), '')
+    return sum(1 for _ in skill_pattern(skill_name, aliases).finditer(text))
 $$;
+
+DROP FUNCTION IF EXISTS extract_skills_from_description(STRING);
 
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create Python UDF for Requirements Extraction
@@ -225,7 +223,7 @@ $$;
 CREATE OR REPLACE FUNCTION extract_requirements_from_description(description STRING)
 RETURNS OBJECT
 LANGUAGE PYTHON
-RUNTIME_VERSION = 3.9
+RUNTIME_VERSION = '3.12'
 HANDLER = 'extract_requirements'
 AS
 $$
@@ -243,25 +241,40 @@ def extract_requirements(description):
 
     description_lower = description.lower()
 
-    # Education
-    if re.search(r'\b(bachelor|bachelors|b\.s\.|b\.a\.)\b', description_lower):
+    # Scraped markdown escapes punctuation ("B\.S\.", "3\-5 years") and adds bold markers
+    plain = description.replace(chr(92), '').replace('*', '')
+
+    # Short forms ("BS", "ME") must be followed by in/of/degree: alone they are everyday words
+    if re.search(r"(?i:\bbachelor(?:['’]?s)?\b|\bb\.(?:s|a|e|sc|tech|com)\b|\bb\.?(?:sc|tech|com)\b|\bbca\b|\bbba\b)"
+                 r"|\b(?:BS|BA|BE)\s+(?:in|of|degree)\b", plain):
         requirements['education'].append("Bachelor's Degree")
 
-    if re.search(r'\b(master|masters|m\.s\.|m\.a\.)\b', description_lower):
+    # Bare "master" is not enough: "Scrum Master", "master data"
+    if re.search(r"(?i:\bmaster['’]s\b|\bmasters\b|(?<!scrum )\bmaster (?:of|in|degree|preferred|required)\b|\bm\.(?:s|a|e|sc|tech|com|c\.a)\b"
+                 r"|\bm\.?(?:sc|tech|com)\b|\bmca\b|\bmba\b|\bm\.b\.a\b)"
+                 r"|\b(?:MS|MA|ME)\s+(?:in|of|degree)\b", plain):
         requirements['education'].append("Master's Degree")
 
-    if re.search(r'\b(phd|ph\.d\.|doctorate|doctoral)\b', description_lower):
+    if re.search(r"(?i:\bph\.?\s?d\b|\bdoctorate\b|\bdoctoral\b)", plain):
         requirements['education'].append('PhD')
 
-    # Experience years
-    exp_match = re.search(r'(\d+)[\s-]*\+?\s*(?:to\s*(\d+))?\s*years?\s*(?:of)?\s*(?:experience)?', description_lower)
-    if exp_match:
-        min_years = exp_match.group(1)
-        max_years = exp_match.group(2) if exp_match.group(2) else None
+    # A number of years only counts when the text ties it to experience
+    exp_pattern = re.compile(
+        r"(?P<before>\b(?:exp(?:erience)?\b[^\n;\d]{0,40}|minimum(?: of)?|at least|min\.?)\s*)?"
+        r"(?<![\d.])(?P<min>\d{1,2})\s*\+?\s*(?:(?:-|–|—|to)\s*(?P<max>\d{1,2})\s*\+?\s*)?"
+        r"(?:years?|yrs?)\b['’]?"
+        r"(?!\s*(?:old|ago|history|in business))"
+        r"(?P<after>[^.\n;\d]{0,60}\bexp(?:erience)?\b|\s*(?:of\s+)?(?:working|hands-on)\b)?"
+    )
+    for exp_match in exp_pattern.finditer(plain.lower()):
+        if not (exp_match.group('before') or exp_match.group('after')):
+            continue
+        min_years, max_years = exp_match.group('min'), exp_match.group('max')
         if max_years:
             requirements['experience_years'] = f"{min_years}-{max_years} years"
         else:
             requirements['experience_years'] = f"{min_years}+ years"
+        break
 
     # Certifications
     if re.search(r'\b(aws certified|aws certification)\b', description_lower):
@@ -285,7 +298,7 @@ $$;
 CREATE OR REPLACE FUNCTION extract_benefits_from_description(description STRING)
 RETURNS ARRAY
 LANGUAGE PYTHON
-RUNTIME_VERSION = 3.9
+RUNTIME_VERSION = '3.12'
 HANDLER = 'extract_benefits'
 AS
 $$
@@ -296,23 +309,23 @@ def extract_benefits(description):
         return []
 
     benefits = []
-    description_lower = description.lower()
+    description_lower = description.replace(chr(92), '').replace('*', '').lower()
 
     benefit_patterns = {
         'Health Insurance': [r'health insurance', r'medical coverage', r'health benefits', r'medical insurance'],
-        '401k/Retirement': [r'401k', r'retirement plan', r'pension'],
+        '401k/Retirement': [r'401\s?\(?k\)?', r'retirement (?:plan|benefit|saving)', r'\bpension (?:plan|scheme|benefit|contribution)', r'contributions? to pension', r'(?:,|\band) pension\s*(?:,|\.|and\b)'],
         'Remote Work': [r'remote work', r'work from home', r'\bwfh\b', r'remote-first', r'fully remote'],
         'Flexible Hours': [r'flexible hours', r'flexible schedule', r'flex time', r'flexible working'],
         'Paid Time Off': [r'paid time off', r'\bpto\b', r'vacation days', r'paid leave', r'unlimited pto'],
-        'Professional Development': [r'professional development', r'training', r'learning budget', r'education reimbursement', r'conference'],
-        'Stock Options': [r'stock options', r'equity', r'\brsu\b', r'restricted stock', r'esop'],
+        'Professional Development': [r'professional development', r'learning (?:budget|allowance|stipend)', r'(?:education|tuition|certification) reimbursement', r'(?:training|conference) (?:budget|allowance|stipend|reimbursement)', r'(?:paid|free|sponsored) (?:training|certification)'],
+        'Stock Options': [r'stock options?', r'\bequity (?:grant|compensation|package|options?|awards?|plan|program)', r'\b(?:company|employee|stock) equity\b', r'(?:bonus|salary|compensation|cash)(?:,| and| \+| &| or) equity\b', r'\brsus?\b', r'restricted stock', r'\besops?\b'],
         'Dental Insurance': [r'dental insurance', r'dental coverage'],
         'Vision Insurance': [r'vision insurance', r'vision coverage'],
         'Life Insurance': [r'life insurance'],
         'Parental Leave': [r'parental leave', r'maternity leave', r'paternity leave'],
-        'Gym Membership': [r'gym membership', r'fitness', r'wellness program'],
-        'Free Food': [r'free lunch', r'free food', r'catered meals', r'snacks'],
-        'Commuter Benefits': [r'commuter benefits', r'transportation', r'parking']
+        'Gym Membership': [r'gym membership', r'\bgym (?:access|benefit|reimbursement|allowance)', r'fitness (?:benefit|reimbursement|allowance|membership|program)', r'wellness (?:program|allowance|stipend)'],
+        'Free Food': [r'free (?:lunch|food|meals?|snacks)', r'catered (?:meals|lunch)', r'(?:food|meals?|lunch|snacks) (?:is |are )?provided', r'\bmeals/snacks\b', r'\bfood (?:allowance|coupons?)'],
+        'Commuter Benefits': [r'commut(?:er|ing) (?:benefit|assistance|allowance)', r'\btransport(?:ation)? (?:benefit|allowance|assistance|facility|provided|reimbursement)', r'\bcab (?:facility|service|allowance)', r'(?:free|on-?site|paid) parking', r'\bparking (?:allowance|benefit|provided)', r'commuter assistance']
     }
 
     for benefit, patterns in benefit_patterns.items():
@@ -365,15 +378,16 @@ BEGIN
 
     -- Extract and insert skills
     INSERT INTO JOB_EXTRACTED_SKILLS (JOB_ID, SKILL_ID, SKILL_NAME, MENTION_COUNT, CONFIDENCE_SCORE)
-    SELECT
-        :job_id_param,
-        sm.SKILL_ID,
-        f.VALUE::STRING,
-        1,
-        0.8
-    FROM TABLE(FLATTEN(extract_skills_from_description(:description_text))) f,
-         SKILLS_MASTER sm
-    WHERE UPPER(sm.SKILL_NAME) = UPPER(f.VALUE::STRING);
+    SELECT JOB_ID, SKILL_ID, SKILL_NAME, MENTIONS, 0.8
+    FROM (
+        SELECT
+            :job_id_param AS JOB_ID,
+            sm.SKILL_ID,
+            sm.SKILL_NAME,
+            count_skill_mentions(:description_text, sm.SKILL_NAME, sm.ALIASES) AS MENTIONS
+        FROM SKILLS_MASTER sm
+    )
+    WHERE MENTIONS > 0;
 
     -- Extract and insert requirements
     SELECT extract_requirements_from_description(:description_text) INTO :requirements_obj;
@@ -412,24 +426,27 @@ $$;
 -- Extract for single job
 -- CALL sp_python_extract_single_job(2);
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Update all jobs with extracted skills using SQL
+-- Rebuild extracted skills, benefits and requirements for all jobs
+-- Safe to rerun. These tables are fully derived from JOBS, so each is replaced, and the
+-- transaction keeps the old rows if any statement fails.
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-INSERT INTO JOB_EXTRACTED_SKILLS (JOB_ID, SKILL_ID, SKILL_NAME, MENTION_COUNT, CONFIDENCE_SCORE)
-SELECT
-    j.JOB_ID,
-    sm.SKILL_ID,
-    f.VALUE::STRING,
-    1,
-    0.8
-FROM JOBS j,
-     TABLE(FLATTEN(extract_skills_from_description(j.DESCRIPTION))) f,
-     SKILLS_MASTER sm
-WHERE UPPER(sm.SKILL_NAME) = UPPER(f.VALUE::STRING)
-AND j.JOB_ID NOT IN (SELECT DISTINCT JOB_ID FROM JOB_EXTRACTED_SKILLS);
+BEGIN TRANSACTION;
 
--- --------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Update all jobs with extracted benefits using SQL
--- --------------------------------------------------------------------------------------------------------------------------------------------------------------
+DELETE FROM JOB_EXTRACTED_SKILLS;
+INSERT INTO JOB_EXTRACTED_SKILLS (JOB_ID, SKILL_ID, SKILL_NAME, MENTION_COUNT, CONFIDENCE_SCORE)
+SELECT JOB_ID, SKILL_ID, SKILL_NAME, MENTIONS, 0.8
+FROM (
+    SELECT
+        j.JOB_ID,
+        sm.SKILL_ID,
+        sm.SKILL_NAME,
+        count_skill_mentions(j.DESCRIPTION, sm.SKILL_NAME, sm.ALIASES) AS MENTIONS
+    FROM JOBS j
+    CROSS JOIN SKILLS_MASTER sm
+)
+WHERE MENTIONS > 0;
+
+DELETE FROM JOB_EXTRACTED_BENEFITS;
 INSERT INTO JOB_EXTRACTED_BENEFITS (JOB_ID, BENEFIT_TYPE, BENEFIT_DESCRIPTION, EXTRACTED_AT )
 SELECT
     j.JOB_ID,
@@ -439,9 +456,7 @@ SELECT
 FROM JOBS j,
      TABLE(FLATTEN(extract_benefits_from_description(j.DESCRIPTION))) f;
 
--- --------------------------------------------------------------------------------------------------------------------------------------------------------------
--- Update all jobs with extracted benefits using SQL
--- --------------------------------------------------------------------------------------------------------------------------------------------------------------
+DELETE FROM JOB_EXTRACTED_REQUIREMENTS;
 INSERT INTO JOB_EXTRACTED_REQUIREMENTS (JOB_ID, REQUIREMENT_TYPE, REQUIREMENT_VALUE)
 WITH req AS (
     SELECT
@@ -476,5 +491,5 @@ SELECT
     f.VALUE::STRING
 FROM req r,
      TABLE(FLATTEN(r.req_obj:certifications)) f;
--- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-SELECT * FROM
+
+COMMIT;

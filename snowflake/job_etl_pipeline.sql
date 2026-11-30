@@ -1,7 +1,7 @@
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- CREATE File_Format for stage files
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE FILE FORMAT my_pipe_format
+CREATE FILE FORMAT IF NOT EXISTS my_pipe_format
     TYPE = 'CSV'
     FIELD_DELIMITER = '|'
     FIELD_OPTIONALLY_ENCLOSED_BY = '"'
@@ -11,14 +11,14 @@ CREATE OR REPLACE FILE FORMAT my_pipe_format
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- CREATE Stage
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE [ OR REPLACE ] STAGE scrapped_jobs
-    [ FILE_FORMAT = my_pipe_format ]
-    [ COMMENT = 'A named internal stage for loading jobs data.' ];
+CREATE STAGE IF NOT EXISTS scrapped_jobs
+    FILE_FORMAT = (FORMAT_NAME = 'my_pipe_format')
+    COMMENT = 'A named internal stage for loading jobs data.';
 
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- CREATE JOBS_LOAD Table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOBS_LOAD (
+CREATE TABLE IF NOT EXISTS JOBS_LOAD (
 	ID VARCHAR(1000) NOT NULL,
 	SITE VARCHAR(255),
 	JOB_URL VARCHAR(1000),
@@ -61,7 +61,7 @@ CREATE OR REPLACE TABLE JOBS_LOAD (
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- CREATE JOBS_STAGE table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOBS_STAGE (
+CREATE TABLE IF NOT EXISTS JOBS_STAGE (
 	STAGE_ID NUMBER(38,0) autoincrement start 1 increment 1 noorder,
 	SITE VARCHAR(16777216),
 	JOB_URL VARCHAR(16777216),
@@ -73,8 +73,8 @@ CREATE OR REPLACE TABLE JOBS_STAGE (
 	JOB_TYPE VARCHAR(16777216),
 	SALARY_SOURCE VARCHAR(16777216),
 	INTERVAL VARCHAR(16777216),
-	MIN_AMOUNT NUMBER(38,0),
-	MAX_AMOUNT NUMBER(38,0),
+	MIN_AMOUNT NUMBER(38,2),
+	MAX_AMOUNT NUMBER(38,2),
 	CURRENCY VARCHAR(16777216),
 	IS_REMOTE VARCHAR(16777216),
 	JOB_LEVEL VARCHAR(16777216),
@@ -104,7 +104,7 @@ CREATE OR REPLACE TABLE JOBS_STAGE (
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create JOBS Target table
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE JOBS (
+CREATE TABLE IF NOT EXISTS JOBS (
     JOB_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     SITE STRING,
     JOB_URL STRING UNIQUE,
@@ -116,8 +116,8 @@ CREATE OR REPLACE TABLE JOBS (
     JOB_TYPE STRING,
     SALARY_SOURCE STRING,
     INTERVAL STRING,
-    MIN_AMOUNT NUMBER,
-    MAX_AMOUNT NUMBER,
+    MIN_AMOUNT NUMBER(38,2),
+    MAX_AMOUNT NUMBER(38,2),
     CURRENCY STRING,
     IS_REMOTE STRING,
     JOB_LEVEL STRING,
@@ -147,7 +147,7 @@ CREATE OR REPLACE TABLE JOBS (
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create BATCH_LOG table to track all batch operations
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CREATE OR REPLACE TABLE BATCH_LOG (
+CREATE TABLE IF NOT EXISTS BATCH_LOG (
     BATCH_LOG_ID INTEGER AUTOINCREMENT PRIMARY KEY,
     BATCH_ID STRING UNIQUE NOT NULL,
     FILE_NAME STRING,
@@ -166,9 +166,45 @@ CREATE OR REPLACE TABLE BATCH_LOG (
 );
 
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
+-- Upgrade tables created before salaries had decimals. Snowflake can't change a column's scale,
+-- so the values move to a new column. The old one is kept as *_AMOUNT_INT; nothing is dropped.
+-- --------------------------------------------------------------------------------------------------------------------------------------------------------------
+EXECUTE IMMEDIATE $$
+DECLARE
+    old_columns CURSOR FOR
+        SELECT TABLE_NAME, COLUMN_NAME
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = CURRENT_SCHEMA()
+        AND TABLE_NAME IN ('JOBS', 'JOBS_STAGE')
+        AND COLUMN_NAME IN ('MIN_AMOUNT', 'MAX_AMOUNT')
+        AND NUMERIC_SCALE = 0;
+    tbl STRING;
+    col STRING;
+    stmt STRING;
+    upgraded INTEGER DEFAULT 0;
+BEGIN
+    FOR r IN old_columns DO
+        tbl := r.TABLE_NAME;
+        col := r.COLUMN_NAME;
+        stmt := 'ALTER TABLE ' || tbl || ' ADD COLUMN IF NOT EXISTS ' || col || '_NEW NUMBER(38,2)';
+        EXECUTE IMMEDIATE :stmt;
+        stmt := 'UPDATE ' || tbl || ' SET ' || col || '_NEW = ' || col;
+        EXECUTE IMMEDIATE :stmt;
+        stmt := 'ALTER TABLE ' || tbl || ' RENAME COLUMN ' || col || ' TO ' || col || '_INT';
+        EXECUTE IMMEDIATE :stmt;
+        stmt := 'ALTER TABLE ' || tbl || ' RENAME COLUMN ' || col || '_NEW TO ' || col;
+        EXECUTE IMMEDIATE :stmt;
+        upgraded := upgraded + 1;
+    END FOR;
+    RETURN 'Salary columns upgraded: ' || upgraded;
+END;
+$$;
+
+-- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 -- Create ETL stored procedure to move data from file_stage to target with batch logging
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 CREATE OR REPLACE PROCEDURE sp_etl_jobs_pipeline(file_path STRING)
+COPY GRANTS
 RETURNS STRING
 LANGUAGE SQL
 AS
@@ -230,6 +266,10 @@ BEGIN
         -- Get row count from temp table
         SELECT COUNT(*) INTO :rows_in_file FROM temp_jobs_load;
 
+        -- Steps 3-6 succeed or fail together. No DDL may run inside this
+        -- transaction: DDL commits implicitly in Snowflake.
+        BEGIN TRANSACTION;
+
         -- Step 3: Insert into jobs_load with batch_id
         INSERT INTO jobs_load (
             ID, SITE, JOB_URL, JOB_URL_DIRECT, TITLE, COMPANY, LOCATION, DATE_POSTED,
@@ -256,7 +296,8 @@ BEGIN
 
         rows_loaded := SQLROWCOUNT;
 
-        -- Step 4: Insert into jobs_stage (transform and deduplicate)
+        -- Step 4: Insert into jobs_stage (transform, one row per URL in this batch).
+        -- URLs from earlier batches are kept so step 5 can update them.
         INSERT INTO jobs_stage (
             SITE, JOB_URL, JOB_URL_DIRECT, TITLE, COMPANY, LOCATION, DATE_POSTED,
             JOB_TYPE, SALARY_SOURCE, INTERVAL, MIN_AMOUNT, MAX_AMOUNT, CURRENCY,
@@ -271,15 +312,15 @@ BEGIN
             NULLIF(TRIM(l.SITE), ''),
             NULLIF(TRIM(l.JOB_URL), ''),
             NULLIF(TRIM(l.JOB_URL_DIRECT), ''),
-            NULLIF(REPLACE(TRIM(l.TITLE), ' ', '_'), ''),
+            NULLIF(TRIM(l.TITLE), ''),
             NULLIF(TRIM(l.COMPANY), ''),
             NULLIF(TRIM(l.LOCATION), ''),
             TRY_TO_DATE(l.DATE_POSTED, 'YYYY-MM-DD'),
             NULLIF(TRIM(l.JOB_TYPE), ''),
             NULLIF(TRIM(l.SALARY_SOURCE), ''),
             NULLIF(TRIM(l.INTERVAL), ''),
-            TRY_TO_NUMBER(l.MIN_AMOUNT),
-            TRY_TO_NUMBER(l.MAX_AMOUNT),
+            TRY_TO_NUMBER(l.MIN_AMOUNT, 38, 2),
+            TRY_TO_NUMBER(l.MAX_AMOUNT, 38, 2),
             NULLIF(TRIM(l.CURRENCY), ''),
             NULLIF(l.IS_REMOTE, ''),
             NULLIF(TRIM(l.JOB_LEVEL), ''),
@@ -297,7 +338,7 @@ BEGIN
             NULLIF(TRIM(l.COMPANY_DESCRIPTION), ''),
             NULLIF(l.SKILLS, ''),
             NULLIF(l.EXPERIENCE_RANGE, ''),
-            TRY_TO_NUMBER(l.COMPANY_RATING),
+            TRY_TO_NUMBER(l.COMPANY_RATING, 3, 2),
             TRY_TO_NUMBER(l.COMPANY_REVIEWS_COUNT),
             TRY_TO_NUMBER(l.VACANCY_COUNT),
             NULLIF(l.WORK_FROM_HOME_TYPE, ''),
@@ -305,13 +346,61 @@ BEGIN
             CURRENT_TIMESTAMP(),
             l.BATCH_ID
         FROM jobs_load l
-        LEFT JOIN jobs_stage s ON l.JOB_URL = s.JOB_URL
-        WHERE s.JOB_URL IS NULL
-        AND l.BATCH_ID = :batch_id;
+        WHERE l.BATCH_ID = :batch_id
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY COALESCE(NULLIF(TRIM(l.JOB_URL), ''), l.ID)
+            ORDER BY l.ID
+        ) = 1;
 
         rows_staged := SQLROWCOUNT;
 
-        -- Step 5: Insert new jobs into JOBS table
+        -- Step 5: Update existing jobs that changed. COALESCE keeps the stored value
+        -- when a re-scrape returns nothing for a column.
+        MERGE INTO JOBS j
+        USING (
+            SELECT * FROM jobs_stage WHERE BATCH_ID = :batch_id
+        ) s
+        ON j.JOB_URL = s.JOB_URL
+        WHEN MATCHED AND (
+            COALESCE(s.TITLE, j.TITLE) IS DISTINCT FROM j.TITLE
+            OR COALESCE(s.COMPANY, j.COMPANY) IS DISTINCT FROM j.COMPANY
+            OR COALESCE(s.LOCATION, j.LOCATION) IS DISTINCT FROM j.LOCATION
+            OR COALESCE(s.DATE_POSTED, j.DATE_POSTED) IS DISTINCT FROM j.DATE_POSTED
+            OR COALESCE(s.JOB_TYPE, j.JOB_TYPE) IS DISTINCT FROM j.JOB_TYPE
+            OR COALESCE(s.SALARY_SOURCE, j.SALARY_SOURCE) IS DISTINCT FROM j.SALARY_SOURCE
+            OR COALESCE(s.INTERVAL, j.INTERVAL) IS DISTINCT FROM j.INTERVAL
+            OR COALESCE(s.MIN_AMOUNT, j.MIN_AMOUNT) IS DISTINCT FROM j.MIN_AMOUNT
+            OR COALESCE(s.MAX_AMOUNT, j.MAX_AMOUNT) IS DISTINCT FROM j.MAX_AMOUNT
+            OR COALESCE(s.CURRENCY, j.CURRENCY) IS DISTINCT FROM j.CURRENCY
+            OR COALESCE(s.IS_REMOTE, j.IS_REMOTE) IS DISTINCT FROM j.IS_REMOTE
+            OR COALESCE(s.JOB_LEVEL, j.JOB_LEVEL) IS DISTINCT FROM j.JOB_LEVEL
+            OR COALESCE(s.JOB_FUNCTION, j.JOB_FUNCTION) IS DISTINCT FROM j.JOB_FUNCTION
+            OR COALESCE(s.DESCRIPTION, j.DESCRIPTION) IS DISTINCT FROM j.DESCRIPTION
+            OR COALESCE(s.COMPANY_RATING, j.COMPANY_RATING) IS DISTINCT FROM j.COMPANY_RATING
+            OR COALESCE(s.VACANCY_COUNT, j.VACANCY_COUNT) IS DISTINCT FROM j.VACANCY_COUNT
+        ) THEN UPDATE SET
+            j.TITLE = COALESCE(s.TITLE, j.TITLE),
+            j.COMPANY = COALESCE(s.COMPANY, j.COMPANY),
+            j.LOCATION = COALESCE(s.LOCATION, j.LOCATION),
+            j.DATE_POSTED = COALESCE(s.DATE_POSTED, j.DATE_POSTED),
+            j.JOB_TYPE = COALESCE(s.JOB_TYPE, j.JOB_TYPE),
+            j.SALARY_SOURCE = COALESCE(s.SALARY_SOURCE, j.SALARY_SOURCE),
+            j.INTERVAL = COALESCE(s.INTERVAL, j.INTERVAL),
+            j.MIN_AMOUNT = COALESCE(s.MIN_AMOUNT, j.MIN_AMOUNT),
+            j.MAX_AMOUNT = COALESCE(s.MAX_AMOUNT, j.MAX_AMOUNT),
+            j.CURRENCY = COALESCE(s.CURRENCY, j.CURRENCY),
+            j.IS_REMOTE = COALESCE(s.IS_REMOTE, j.IS_REMOTE),
+            j.JOB_LEVEL = COALESCE(s.JOB_LEVEL, j.JOB_LEVEL),
+            j.JOB_FUNCTION = COALESCE(s.JOB_FUNCTION, j.JOB_FUNCTION),
+            j.DESCRIPTION = COALESCE(s.DESCRIPTION, j.DESCRIPTION),
+            j.COMPANY_RATING = COALESCE(s.COMPANY_RATING, j.COMPANY_RATING),
+            j.VACANCY_COUNT = COALESCE(s.VACANCY_COUNT, j.VACANCY_COUNT),
+            j.UPDATED_AT = CURRENT_TIMESTAMP(),
+            j.BATCH_ID = s.BATCH_ID;
+
+        rows_updated := SQLROWCOUNT;
+
+        -- Step 6: Insert new jobs into JOBS table
         INSERT INTO JOBS (
             SITE, JOB_URL, JOB_URL_DIRECT, TITLE, COMPANY, LOCATION, DATE_POSTED,
             JOB_TYPE, SALARY_SOURCE, INTERVAL, MIN_AMOUNT, MAX_AMOUNT, CURRENCY,
@@ -339,33 +428,7 @@ BEGIN
 
         rows_inserted := SQLROWCOUNT;
 
-        -- Step 6: Update existing jobs if any changes
-        MERGE INTO JOBS j
-        USING (
-            SELECT * FROM jobs_stage WHERE BATCH_ID = :batch_id
-        ) s
-        ON j.JOB_URL = s.JOB_URL
-        WHEN MATCHED THEN UPDATE SET
-            j.TITLE = s.TITLE,
-            j.COMPANY = s.COMPANY,
-            j.LOCATION = s.LOCATION,
-            j.DATE_POSTED = s.DATE_POSTED,
-            j.JOB_TYPE = s.JOB_TYPE,
-            j.SALARY_SOURCE = s.SALARY_SOURCE,
-            j.INTERVAL = s.INTERVAL,
-            j.MIN_AMOUNT = s.MIN_AMOUNT,
-            j.MAX_AMOUNT = s.MAX_AMOUNT,
-            j.CURRENCY = s.CURRENCY,
-            j.IS_REMOTE = s.IS_REMOTE,
-            j.JOB_LEVEL = s.JOB_LEVEL,
-            j.JOB_FUNCTION = s.JOB_FUNCTION,
-            j.DESCRIPTION = s.DESCRIPTION,
-            j.COMPANY_RATING = s.COMPANY_RATING,
-            j.VACANCY_COUNT = s.VACANCY_COUNT,
-            j.UPDATED_AT = CURRENT_TIMESTAMP(),
-            j.BATCH_ID = s.BATCH_ID;
-
-        rows_updated := SQLROWCOUNT - rows_inserted;
+        COMMIT;
 
         -- Clean up temp table
         DROP TABLE IF EXISTS temp_jobs_load;
@@ -377,6 +440,12 @@ BEGIN
     EXCEPTION
         WHEN OTHER THEN
             error_msg := SQLERRM;
+            ROLLBACK;
+            -- Nothing was kept, so do not log partial counts
+            rows_loaded := 0;
+            rows_staged := 0;
+            rows_inserted := 0;
+            rows_updated := 0;
             batch_status := 'FAILED';
             end_ts := CURRENT_TIMESTAMP();
             DROP TABLE IF EXISTS temp_jobs_load;
@@ -419,7 +488,7 @@ $$;
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
 --  Execute the procedure
 -- --------------------------------------------------------------------------------------------------------------------------------------------------------------
-CALL sp_etl_jobs_pipeline('@scrapped_jobs/jobs_2025-12-09_11-24-48.csv');
+-- CALL sp_etl_jobs_pipeline('@scrapped_jobs/jobs_2025-12-09_11-24-48.csv');
 -- Query batch log to see all processing history
 SELECT
     BATCH_LOG_ID,
