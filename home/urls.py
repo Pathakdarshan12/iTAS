@@ -5,6 +5,7 @@ urlpatterns = [
     path('', views.index, name='index'),
     path('job_list/', views.job_search, name='job_list'),
     path('job_search/', views.job_search, name='job_search'),
+    path('job_track/', views.job_track, name='job_track'),
     path('resume_analyzer/', views.resume_analyzer, name='resume_analyzer'),
     # Override admin_material's public versions of these pages
     path('notification/', views.notification, name='notification'),

@@ -1,5 +1,11 @@
 from django.shortcuts import render
-from home.models import Jobs
+from datetime import datetime, timedelta
+
+from django.db.models import Q
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
+from home.models import Jobs, JobTracker
 from django.shortcuts import render, redirect
 from django.contrib.auth.views import LoginView, PasswordResetView, PasswordChangeView, PasswordResetConfirmView
 from admin_material.forms import RegistrationForm, LoginForm, UserPasswordResetForm, UserSetPasswordForm, UserPasswordChangeForm
@@ -9,6 +15,11 @@ from django.core.paginator import Paginator
 from django.views.decorators.http import require_POST
 
 JOBS_PER_PAGE = 50
+
+# Filter choices for the jobs page: value -> label
+AGE_CHOICES = {'1': 'Last 24 hours', '7': 'Last 7 days', '30': 'Last 30 days', '90': 'Last 90 days', 'all': 'Any time'}
+STATUS_CHOICES = {'': 'All jobs', 'new': 'Not applied', 'saved': 'Saved', 'applied': 'Applied'}
+DEFAULT_AGE = '30'
 
 
 # Pages
@@ -21,11 +32,70 @@ def resume_analyzer(request):
 
 @login_required
 def job_search(request):
+  query = request.GET.get('q', '').strip()[:200]
+  site = request.GET.get('site', '')
+  status = request.GET.get('status', '')
+  if status not in STATUS_CHOICES:
+    status = ''
+  # Saved and applied jobs stay visible however old they are, unless an age is chosen
+  age = request.GET.get('age', '')
+  if age not in AGE_CHOICES:
+    age = 'all' if status in ('saved', 'applied') else DEFAULT_AGE
+
+  jobs = Jobs.objects.only('title', 'company', 'location', 'site', 'job_url', 'job_url_direct',
+                           'date_posted', 'jobs_scraped_at')
+  for word in query.split()[:10]:
+    jobs = jobs.filter(Q(title__icontains=word) | Q(company__icontains=word) | Q(location__icontains=word))
+  if site:
+    jobs = jobs.filter(site=site)
+  if age != 'all':
+    # jobs_scraped_at holds local ISO text, so it sorts and compares as a string
+    jobs = jobs.filter(jobs_scraped_at__gte=(datetime.now() - timedelta(days=int(age))).isoformat())
+  mine = JobTracker.objects.filter(user=request.user)
+  applied = mine.filter(applied_at__isnull=False).values('job_id')
+  if status == 'saved':
+    jobs = jobs.filter(pk__in=mine.filter(saved_at__isnull=False).values('job_id'))
+  elif status == 'applied':
+    jobs = jobs.filter(pk__in=applied)
+  elif status == 'new':
+    jobs = jobs.exclude(pk__in=applied)
+
   # id breaks ties: every job in a batch shares the same jobs_scraped_at
-  jobs = (Jobs.objects.only('title', 'company', 'location', 'site', 'job_url')
-          .order_by('-jobs_scraped_at', 'id'))
+  jobs = jobs.order_by('-jobs_scraped_at', 'id')
   page = Paginator(jobs, JOBS_PER_PAGE).get_page(request.GET.get('page'))
-  return render(request, 'pages/job_search.html', { 'segment': 'job_search', 'jobs': page })
+  trackers = {t.job_id: t for t in mine.filter(job__in=[job.pk for job in page])}
+  for job in page:
+    job.tracker = trackers.get(job.pk)
+
+  params = request.GET.copy()
+  params.pop('page', None)
+  return render(request, 'pages/job_search.html', {
+    'segment': 'job_search', 'jobs': page, 'query': query, 'site': site, 'status': status, 'age': age,
+    'sites': Jobs.objects.exclude(site='').order_by('site').values_list('site', flat=True).distinct(),
+    'age_choices': AGE_CHOICES.items(), 'status_choices': STATUS_CHOICES.items(),
+    'filters': params.urlencode(),
+  })
+
+@login_required
+@require_POST
+def job_track(request):
+  changes = {
+    'save': ('saved_at', True), 'unsave': ('saved_at', False),
+    'applied': ('applied_at', True), 'unapplied': ('applied_at', False),
+  }
+  change = changes.get(request.POST.get('action'))
+  if change:
+    field, on = change
+    job = get_object_or_404(Jobs, pk=request.POST.get('job', ''))
+    tracker, _ = JobTracker.objects.get_or_create(user=request.user, job=job)
+    # Keep the first date if the button is pressed twice
+    if on != bool(getattr(tracker, field)):
+      setattr(tracker, field, timezone.now() if on else None)
+      tracker.save(update_fields=[field])
+  target = request.POST.get('next', '')
+  if not url_has_allowed_host_and_scheme(target, {request.get_host()}, require_https=request.is_secure()):
+    target = '/job_search/'
+  return redirect(target)
 
 @login_required
 def notification(request):

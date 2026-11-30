@@ -15,55 +15,93 @@
               </div>
             </div>
             <div class="card-body px-0 pb-2">
+              <style>
+                /* The dark theme leaves select text dark on dark; no transition, so it is never mid-fade */
+                .dark-version .job-filters select.form-control { color: #fff !important; transition: none; }
+                .dark-version .job-filters option { color: #344767; background: #fff; }
+                /* The theme pins the footer to the window, over a long list */
+                .main-content .footer { position: static !important; }
+              </style>
+              <form method="get" class="job-filters row g-2 px-4 pb-3 align-items-end">
+                <div class="col-md-4">
+                  <label class="text-sm mb-1" for="f-q">Search</label>
+                  <input id="f-q" type="search" name="q" value="{{ query }}" class="form-control border px-2" placeholder="Title, company or location">
+                </div>
+                <div class="col-md-2">
+                  <label class="text-sm mb-1" for="f-site">Platform</label>
+                  <select id="f-site" name="site" class="form-control border px-2">
+                    <option value="">All</option>
+                    {% for s in sites %}<option value="{{ s }}" {% if s == site %}selected{% endif %}>{{ s }}</option>{% endfor %}
+                  </select>
+                </div>
+                <div class="col-md-2">
+                  <label class="text-sm mb-1" for="f-age">Scraped</label>
+                  <select id="f-age" name="age" class="form-control border px-2">
+                    {% for value, label in age_choices %}<option value="{{ value }}" {% if value == age %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                  </select>
+                </div>
+                <div class="col-md-2">
+                  <label class="text-sm mb-1" for="f-status">Status</label>
+                  <select id="f-status" name="status" class="form-control border px-2">
+                    {% for value, label in status_choices %}<option value="{{ value }}" {% if value == status %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                  </select>
+                </div>
+                <div class="col-md-2 d-flex gap-2">
+                  <button type="submit" class="btn btn-sm bg-gradient-primary mb-0">Filter</button>
+                  <a href="{% url 'job_search' %}" class="btn btn-sm btn-outline-secondary mb-0">Reset</a>
+                </div>
+              </form>
+              <p class="text-sm px-4 mb-2">{{ jobs.paginator.count }} job{{ jobs.paginator.count|pluralize }}</p>
               <div class="table-responsive p-0">
                 <table class="table align-items-center mb-0">
                   <thead>
                     <tr>
-                      <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Job Title</th>
-                      <th style="width: 150px; text-align: left; overflow: hidden;" class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Company</th>
+                      <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-4">Job</th>
                       <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Location</th>
                       <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Platform</th>
-                      <th class="text-center text-uppercase text-secondary text-xxs font-weight-bolder opacity-7">Action</th>
+                      <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Posted</th>
+                      <th class="text-uppercase text-secondary text-xxs font-weight-bolder opacity-7 ps-2">Action</th>
                     </tr>
-                </thead>
-                <tbody>
+                  </thead>
+                  <tbody>
                     {% for job in jobs %}
                     <tr>
+                      <td class="ps-4 text-wrap" style="max-width: 420px;">
+                        <h6 class="mb-0 text-sm">{{ job.title }}</h6>
+                        <p class="text-sm mb-0">{{ job.company }}</p>
+                        {% if job.tracker.applied_at %}<span class="text-xs text-success">Applied {{ job.tracker.applied_at|date:"j M Y" }}</span>{% endif %}
+                      </td>
+                      <td class="text-wrap"><span class="text-xs">{{ job.location }}</span></td>
+                      <td><span class="text-xs">{{ job.site }}</span></td>
+                      <td><span class="text-xs">{{ job.date_posted|default:"-" }}</span></td>
                       <td>
-                        <div class="d-flex px-2 py-1">
-                          <div class="d-flex flex-column justify-content-center">
-                            <h6 class="mb-0 text-sm">{{ job.title }}</h6>
-                          </div>
+                        <div class="d-flex flex-wrap gap-2">
+                          {% if job.company_apply_url %}
+                          <a href="{{ job.company_apply_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm bg-gradient-success mb-0">Apply on company site</a>
+                          {% endif %}
+                          {% if job.apply_url %}
+                          <a href="{{ job.apply_url }}" target="_blank" rel="noopener noreferrer" class="btn btn-sm mb-0 {% if job.company_apply_url %}btn-outline-success{% else %}bg-gradient-success{% endif %}">Apply on {{ job.site }}</a>
+                          {% endif %}
+                          <form method="post" action="{% url 'job_track' %}" class="d-flex flex-wrap gap-2">
+                            {% csrf_token %}
+                            <input type="hidden" name="job" value="{{ job.pk }}">
+                            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                            <button name="action" value="{% if job.tracker.saved_at %}unsave{% else %}save{% endif %}" class="btn btn-sm mb-0 {% if job.tracker.saved_at %}bg-gradient-info{% else %}btn-outline-info{% endif %}">{% if job.tracker.saved_at %}Saved{% else %}Save{% endif %}</button>
+                            <button name="action" value="{% if job.tracker.applied_at %}unapplied{% else %}applied{% endif %}" class="btn btn-sm mb-0 btn-outline-secondary">{% if job.tracker.applied_at %}Undo applied{% else %}Mark as applied{% endif %}</button>
+                          </form>
                         </div>
-                      </td>
-                      <td style="width: 150px; text-align: left; overflow: hidden;">
-                        <p class="text-sm font-weight-bold mb-0">{{ job.company }}</p>
-                    </td>                    
-                      <td class="align-left">
-                        <span class="text-xs font-weight-bold mb-0">{{ job.location }}</span>
-                      </td>
-                      <td>
-                        <p class="text-xs font-weight-bold mb-0">{{ job.site }}</p>
-                      </td>
-                      <td class="align-middle">
-                        <a href="{{ job.job_url }}" rel="noopener noreferrer" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
-                          <span class="badge badge-sm bg-gradient-success">Apply</span>
-                        </a>
-                        <a href="{{ job.job_url }}" rel="noopener noreferrer" class="text-secondary font-weight-bold text-xs" data-toggle="tooltip" data-original-title="Edit user" target="_blank">
-                          <span class="badge badge-sm bg-gradient-info">Save</span>
-                        </a>
                       </td>
                     </tr>
                     {% empty %}
-                    <tr><td colspan="5" class="text-center text-sm py-4">No jobs found.</td></tr>
+                    <tr><td colspan="5" class="text-center text-sm py-4">No jobs found. Try a longer time range or Reset.</td></tr>
                     {% endfor %}
-                </tbody>
+                  </tbody>
                 </table>
                 {% if jobs.has_other_pages %}
                 <div class="d-flex justify-content-between px-4 pt-3 text-sm">
-                  <span>{% if jobs.has_previous %}<a href="?page={{ jobs.previous_page_number }}">Previous</a>{% endif %}</span>
+                  <span>{% if jobs.has_previous %}<a href="?{% if filters %}{{ filters }}&amp;{% endif %}page={{ jobs.previous_page_number }}">Previous</a>{% endif %}</span>
                   <span>Page {{ jobs.number }} of {{ jobs.paginator.num_pages }}</span>
-                  <span>{% if jobs.has_next %}<a href="?page={{ jobs.next_page_number }}">Next</a>{% endif %}</span>
+                  <span>{% if jobs.has_next %}<a href="?{% if filters %}{{ filters }}&amp;{% endif %}page={{ jobs.next_page_number }}">Next</a>{% endif %}</span>
                 </div>
                 {% endif %}
               </div>

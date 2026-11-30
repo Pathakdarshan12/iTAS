@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.utils.html import format_html
 from .models import Jobs, Resume
 
 
@@ -51,10 +52,15 @@ class ResumeAdmin(admin.ModelAdmin):
 
 @admin.register(Jobs)
 class JobsAdmin(admin.ModelAdmin):
-    list_display = ['title', 'company', 'location', 'site', 'date_posted', 'jobs_scraped_at']
+    list_display = ['title', 'apply', 'company', 'location', 'site', 'date_posted', 'jobs_scraped_at']
     list_filter = ['site', 'job_type', 'is_remote']
     search_fields = ['title', 'company', 'location', 'job_url']
     list_per_page = 50
 
     def has_add_permission(self, request):
         return False  # jobs come from the scrape_jobs command
+
+    @admin.display(description='Apply')
+    def apply(self, job):
+        url = job.company_apply_url or job.apply_url
+        return format_html('<a href="{}" target="_blank" rel="noopener noreferrer">Apply</a>', url) if url else '-'

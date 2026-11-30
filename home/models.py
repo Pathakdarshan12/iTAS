@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.contrib.postgres.fields import JSONField
 
@@ -42,10 +43,37 @@ class Jobs(models.Model):
     def __str__(self):
         return self.title or "Untitled Job"
 
+    # Links are scraped, so anything but a web address (e.g. "javascript:") is dropped
+    @staticmethod
+    def _web_url(url):
+        return url if (url or '').lower().startswith(('http://', 'https://')) else ''
+
+    @property
+    def apply_url(self):
+        return self._web_url(self.job_url)
+
+    @property
+    def company_apply_url(self):
+        return self._web_url(self.job_url_direct)
+
     class Meta:
         verbose_name = "Job"
         verbose_name_plural = "Jobs"
         ordering = ['-jobs_scraped_at']
+
+class JobTracker(models.Model):
+    """What one user has done about one job."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='tracked_jobs')
+    job = models.ForeignKey(Jobs, on_delete=models.CASCADE, related_name='trackers')
+    saved_at = models.DateTimeField(null=True, blank=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'job'], name='unique_user_job')]
+
+    def __str__(self):
+        return f"{self.user} - {self.job}"
+
 
 class Resume(models.Model):
     # Basic Info
